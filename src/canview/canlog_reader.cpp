@@ -61,7 +61,41 @@ void CanLogFile::close()
     m_recs.shrink_to_fit();
     m_startNs = 0;
     m_path.clear();
-    m_open = false;
+    m_open   = false;
+    m_stream = false;
+}
+
+void CanLogFile::beginStream(uint64_t startNs)
+{
+    close();
+    m_startNs = startNs;
+    m_stream  = true;
+    m_open    = true;
+    m_path    = "<实时流>";
+    m_recs.reserve(65536);          /* 省掉前几万次扩容 */
+}
+
+void CanLogFile::appendRecord(const canlog_rec_t &rec)
+{
+    if (!m_stream)
+        return;
+
+    /* 调用方传 0 时，用第一条记录自己定基准。
+     * samples() 算 t_ms 全靠 m_startNs，所以它必须在这一刻定下来。 */
+    if (m_recs.empty() && m_startNs == 0)
+        m_startNs = rec.ts_ns;
+
+    m_recs.push_back(rec);
+}
+
+void CanLogFile::trimTo(size_t keep)
+{
+    if (m_recs.size() <= keep)
+        return;
+    m_recs.erase(m_recs.begin(),
+                 m_recs.end() - static_cast<std::ptrdiff_t>(keep));
+    /* 注意：m_startNs 不动。时间轴继续从连接建立那一刻算，
+     * 裁掉头部只是丢掉旧点，不让 x 轴跳回去。 */
 }
 
 double CanLogFile::durationMs() const

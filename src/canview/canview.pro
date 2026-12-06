@@ -5,7 +5,9 @@
 #   某天 canreplay 读得出来、canview 读不出来，排查成本极高。
 #   所以这里直接 ../canlog.c —— 它是 C，C++ 侧用 extern "C" 桥接。
 
-QT       += core gui widgets printsupport
+# network 是后加的：实时模式用 QTcpServer 监听端口，收板子推过来的流。
+# 加之前 QT 只有 core gui widgets printsupport，用不到 QTcpServer。
+QT       += core gui widgets printsupport network
 
 CONFIG   += c++11
 CONFIG   -= app_bundle

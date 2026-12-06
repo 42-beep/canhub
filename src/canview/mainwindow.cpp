@@ -6,13 +6,18 @@
 #include <QComboBox>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QHostAddress>
 #include <QLabel>
 #include <QMessageBox>
 #include <QPen>
 #include <QStatusBar>
+#include <QTcpServer>
+#include <QTcpSocket>
+#include <QTimer>
 #include <QToolBar>
 #include <QVector>
 
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -146,10 +151,18 @@ void MainWindow::refreshCurve()
     g->setData(xs, ys);
 
     m_plot->yAxis->setRange(0, 255);
-    if (xs.size() == 1 || xs.first() == xs.last())
+    if (xs.size() == 1 || xs.first() == xs.last()) {
         m_plot->xAxis->setRange(xs.first(), xs.first() + 1.0);
-    else
+    } else if (m_streamMode) {
+        /* 实时模式下点会无限增长，全范围铺开的话曲线越压越扁。
+         * 只看最近 10 秒，数据不足 10 秒就按实际起点。 */
+        const double win = 10000.0;
+        const double hi  = xs.last();
+        const double lo  = (hi - win > xs.first()) ? (hi - win) : xs.first();
+        m_plot->xAxis->setRange(lo, hi);
+    } else {
         m_plot->xAxis->setRange(xs.first(), xs.last());
+    }
     m_plot->replot();
 
     m_status->setText(tr("%1 帧 · %2 个 ID · 时长 %3 ms · 当前 0x%4 共 %5 点")
@@ -158,4 +171,155 @@ void MainWindow::refreshCurve()
                           .arg(m_log.durationMs(), 0, 'f', 1)
                           .arg(id, 0, 16)
                           .arg(samples.size()));
+}
+
+/* ======================= 流式（实时）模式 ======================= */
+
+void MainWindow::startListen(quint16 port)
+{
+    m_server = new QTcpServer(this);
+    if (!m_server->listen(QHostAddress::Any, port)) {
+        QMessageBox::critical(this, tr("监听失败"),
+                              tr("端口 %1 绑定不上：%2")
+                                  .arg(port)
+                                  .arg(m_server->errorString()));
+        return;
+    }
+    connect(m_server, &QTcpServer::newConnection,
+            this, &MainWindow::onNewConnection);
+
+    m_tick = new QTimer(this);
+    m_tick->setInterval(200);        /* 5 Hz 重画：看着顺，又不至于吃满 CPU */
+    connect(m_tick, &QTimer::timeout, this, &MainWindow::onTick);
+    m_tick->start();
+
+    m_streamMode = true;
+    m_log.beginStream(0);
+
+    setWindowTitle(tr("canview · 实时 :%1").arg(port));
+    m_status->setText(tr("监听 %1 端口，等着板子连上来…").arg(port));
+}
+
+void MainWindow::onNewConnection()
+{
+    while (m_server->hasPendingConnections()) {
+        QTcpSocket *s = m_server->nextPendingConnection();
+
+        if (m_client != nullptr) {
+            /* 同时只服务一个发送端，多余的直接踢掉，
+             * 否则两个流交错着切帧，数据必然错位 */
+            s->abort();
+            s->deleteLater();
+            continue;
+        }
+
+        m_client     = s;
+        m_headerDone = false;
+        m_dirty      = false;
+        m_buf.clear();
+
+        /* 新连接 = 新一段数据，清干净从头开始 */
+        m_log.beginStream(0);
+        m_idBox->blockSignals(true);
+        m_idBox->clear();
+        m_idBox->blockSignals(false);
+        m_plot->clearGraphs();
+        m_plot->replot();
+
+        connect(m_client, &QTcpSocket::readyRead,
+                this, &MainWindow::onReadyRead);
+        connect(m_client, &QTcpSocket::disconnected,
+                this, &MainWindow::onClientGone);
+
+        m_status->setText(tr("已连接 %1:%2，等待数据…")
+                              .arg(m_client->peerAddress().toString())
+                              .arg(m_client->peerPort()));
+    }
+}
+
+void MainWindow::onReadyRead()
+{
+    if (m_client == nullptr)
+        return;
+
+    m_buf.append(m_client->readAll());
+
+    /* 板子上如果把 canlog 写到 /dev/stdout，流开头会有 32 字节文件头。
+     * 靠 magic "CANHUBLG" 认出来并跳过；对不上就当纯记录流。
+     * 必须攒够 32 字节再判断，否则头被拆成两个 TCP 包时会切错位置。 */
+    if (!m_headerDone) {
+        if (m_buf.size() < 32)
+            return;
+        m_headerDone = true;
+        if (m_buf.startsWith("CANHUBLG"))
+            m_buf.remove(0, 32);
+    }
+
+    /* 定长 24 字节切帧；不足一条的尾巴留到下次 readyRead。
+     * TCP 是字节流，不保证一次收到整数条 —— 这步不能省。 */
+    int off = 0;
+    while (m_buf.size() - off >= static_cast<int>(sizeof(canlog_rec_t))) {
+        canlog_rec_t rec;
+        std::memcpy(&rec, m_buf.constData() + off, sizeof(rec));
+        off += static_cast<int>(sizeof(rec));
+        m_log.appendRecord(rec);
+    }
+    if (off > 0)
+        m_buf.remove(0, off);
+
+    m_dirty = true;
+}
+
+void MainWindow::onClientGone()
+{
+    if (m_client != nullptr) {
+        m_client->deleteLater();
+        m_client = nullptr;
+    }
+    m_buf.clear();
+    m_status->setText(tr("连接已断开，本轮共收 %1 帧").arg(m_log.count()));
+}
+
+void MainWindow::onTick()
+{
+    if (!m_streamMode || !m_log.isOpen() || !m_dirty)
+        return;
+    m_dirty = false;
+
+    /* 内存上限：超过 20 万条裁到 10 万。
+     * 3800 帧/秒时 20 万条约 53 秒，裁掉一半后接着跑，曲线永远只看最近的。 */
+    if (m_log.count() > 200000)
+        m_log.trimTo(100000);
+
+    rebuildIdBoxKeepingSelection(m_log.ids());
+    refreshCurve();
+}
+
+void MainWindow::rebuildIdBoxKeepingSelection(const std::vector<uint32_t> &idList)
+{
+    /* ID 个数没变就完全不碰下拉框：
+     * clear + 重填会让它闪，用户正在选的项也会跳掉。 */
+    if (static_cast<size_t>(m_idBox->count()) == idList.size())
+        return;
+
+    const uint32_t keep = m_idBox->currentData().toUInt();
+
+    m_idBox->blockSignals(true);
+    m_idBox->clear();
+    for (uint32_t id : idList) {
+        m_idBox->addItem(QStringLiteral("0x") + QString::number(id, 16).toUpper(),
+                         QVariant::fromValue<uint>(id));
+    }
+    const int idx = m_idBox->findData(QVariant::fromValue<uint>(keep));
+    if (idx >= 0)
+        m_idBox->setCurrentIndex(idx);
+    m_idBox->blockSignals(false);
+}
+
+void MainWindow::setAutoSnapshot(const QString &path, int afterMs)
+{
+    QTimer::singleShot(afterMs, this, [this, path]() {
+        savePlot(path);
+        QCoreApplication::quit();
+    });
 }

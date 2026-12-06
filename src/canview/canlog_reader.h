@@ -68,7 +68,22 @@ public:
     bool open(const std::string &path, std::string *err);
     void close();
 
+    /* ---- 流式（实时）模式 ----
+     * 板子通过 TCP 推过来的记录没有文件头，也不能 seek 回填 count，
+     * 所以不能走 open()。这里提供三个方法把记录直接喂进来，
+     * 之后 ids() / samples() / durationMs() 全部照常可用 ——
+     * 实时和离线共用同一套查询逻辑，不写两遍画图代码。
+     *
+     * beginStream: 清空并进入流式模式。startNs 传 0 表示"用第一条记录自己定"。
+     * appendRecord: 追加一条。只有 beginStream 之后才生效。
+     * trimTo: 只保留最近 keep 条，防止长时间运行把内存吃光。
+     */
+    void beginStream(uint64_t startNs);
+    void appendRecord(const canlog_rec_t &rec);
+    void trimTo(size_t keep);
+
     bool     isOpen() const   { return m_open; }
+    bool     isStream() const { return m_stream; }
     uint64_t count() const    { return m_recs.size(); }
     double   durationMs() const;
     std::string path() const  { return m_path; }
@@ -83,7 +98,8 @@ private:
     std::vector<canlog_rec_t> m_recs;
     uint64_t    m_startNs = 0;
     std::string m_path;
-    bool        m_open = false;
+    bool        m_open   = false;
+    bool        m_stream = false;   /* true = 数据来自网络流，不是文件 */
 };
 
 #endif /* CANVIEW_CANLOG_READER_H */
