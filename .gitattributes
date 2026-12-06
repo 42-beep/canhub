@@ -6,3 +6,8 @@
 *.png binary
 *.jpg binary
 *.bin binary
+*.canlog binary
+
+# 交叉编译产物同理
+*.a binary
+

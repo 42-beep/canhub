@@ -3,13 +3,24 @@ can_receiver
 canreplay
 test_canlog
 test_layout
+can_epoll
+can_send
+can_epoll_arm
+can_send_arm
 
 # 目标文件
 *.o
 *.d
 
-# 运行产生的日志
+# 运行产生的日志。示例日志在 docs/run-board.canlog，单独放行
 *.log
+*.canlog
+!docs/run-board.canlog
+
+# ROS 2 colcon 构建产物
+ros2_ws/build/
+ros2_ws/install/
+ros2_ws/log/
 
 # 编辑器 / 系统
 .vscode/
