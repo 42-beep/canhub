@@ -12,7 +12,7 @@ Linux 下的 CAN 数据中枢：从 SocketCAN 收帧、写定长二进制日志�
 | 能力 | 实现 |
 |---|---|
 | 双路 CAN 并发收帧 | `epoll` 单线程多路复用，一次事件把内核 rcvbuf 抽干到 `EAGAIN` |
-| 收帧与消费解耦 | 自研 SPSC 字节环形缓冲，溢出丢新数据并计数（drop-newest） |
+| 收帧与消费解耦 | 自研无锁 SPSC 环形缓冲（C11 原子 + acquire/release），溢出计数 drop-newest |
 | 事件定序 | 两路共用同一单调时钟，每帧在 `read()` 返回处打到达时间戳 |
 | 落盘 | 定长二进制 `.canlog`，文件头 32B + 记录 24B，可 `mmap` 当数组索引 |
 | 回放 | `canreplay` 输出格式对齐 `candump`，按 ID 过滤 |
@@ -126,6 +126,27 @@ C++ 侧用 `extern "C"` 桥接。两个必须处理的差异写在 `canlog_reade
 见 [ros2_ws/README.md](ros2_ws/README.md)。消息用生态通用的 `can_msgs/Frame`，
 订阅方不用额外装自定义接口包。
 
+## 无锁环形缓冲
+
+`src/ringbuf.*` 是单生产者 / 单消费者队列：收帧线程写、落盘线程读，中间不加锁也不关中断。三条关键设计：
+
+- **只让一方写一个指针**：生产者只改 `head`、消费者只改 `tail`，都是 `_Atomic size_t`。
+  当前长度直接由 `head - tail` 得出，不维护 `size` 字段——那个字段会被两端同时写，是最大的竞争点。
+- **acquire / release，而不是 `volatile`**：生产者先 `memcpy` 数据、再以 `release` 发布 `head`；
+  消费者以 `acquire` 读到 `head` 之后才去读数据。`volatile` 既挡不住 CPU 乱序，也不会生成 ARM 的 `dmb`。
+- **容量取 2 的幂**：索引用 `head & mask` 而不是 `% cap`，长度靠无符号回绕，省掉取模与分支。
+
+搬运按「head 到缓冲区末尾」和「回到开头的剩余部分」分两段 `memcpy`，一次最多碰两次内存。
+
+```bash
+make test     # 单线程绕圈 + 溢出语义 + 双线程 1000 万字节逐字节校验
+make tsan     # 同一份测试用 ThreadSanitizer 再跑一遍，检查数据竞争
+```
+
+实测（本机 x86_64，`-O0`）：1000 万字节、环容量 64 KB、双线程，逐字节校验一致，
+`overflow = 0`，吞吐 500 MB/s 以上；同代码 TSan 编译运行无竞争报告。
+交叉编译到 i.MX6ULL 的产物里能看到 `ldrex/strex` 和 `dmb`，没有链接 `libatomic`。
+
 ## 日志格式
 
 定长二进制，为的是能 `mmap` 当数组直接索引。
@@ -165,8 +186,8 @@ lost            = 0
 
 ## 已知问题
 
-- `ringbuf_write` / `ringbuf_read` 逐字节循环，可按"到缓冲区末尾"和"剩余部分"两段 `memcpy` 优化
-- `ringbuf` 目前非线程安全（单线程收帧场景够用），多线程化需要 `volatile` + 原子指针
+- `ringbuf` 只保证单生产者单消费者；多写者需要换队列结构，不是加把锁的事
+- `ringbuf_reset` 只能在无并发时调用，否则会把两端指针拉到不一致的中间状态
 - 日志文件 `count` 只在正常关闭时回填；异常掉电时靠读侧按文件大小反推
 - 日志格式里**没有存接口名**，所以 `canreplay` 只能硬编码打印 `can0`（哪怕数据来自 `vcan0`）
 - Qt 画图前要判 `dlc`：`data[dlc..7]` 是上一帧的残留，不判就会画出假尖刺

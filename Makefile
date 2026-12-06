@@ -6,7 +6,7 @@ CFLAGS  := -std=c11 -Wall -Wextra -g -O0
 CROSS    := arm-linux-gnueabihf-gcc
 ARMFLAGS := -std=c11 -Wall -Wextra -O2 -static
 
-all: can_receiver canreplay test_canlog
+all: can_receiver canreplay test_canlog can_epoll can_send test_ringbuf
 
 can_receiver: src/can_receiver.c src/canlog.c src/canlog.h
 	$(CC) $(CFLAGS) $(filter %.c,$^) -o $@
@@ -34,11 +34,24 @@ can_epoll_arm: src/can_epoll.c src/canlog.c src/canlog.h src/ringbuf.c src/ringb
 can_send_arm: src/can_send.c
 	$(CROSS) $(ARMFLAGS) $^ -o $@
 
-test: test_canlog
+# 无锁 ringbuf 自测：单线程绕圈 + 溢出语义 + 双线程并发逐字节校验
+test_ringbuf: src/test_ringbuf.c src/ringbuf.c src/ringbuf.h
+	$(CC) $(CFLAGS) -pthread $(filter %.c,$^) -o $@
+
+# 数据竞争检测：同一份测试用 ThreadSanitizer 再编一遍并直接跑。
+# 普通压测跑通只说明这次没触发竞争，TSan 才检查是否真的不存在。
+# 必须 setarch -R 关掉 ASLR：内核 6.x 的 mmap 随机化熵太高，TSan 启动时
+# 会直接报 "unexpected memory mapping" 退出。
+tsan: src/test_ringbuf.c src/ringbuf.c src/ringbuf.h
+	$(CC) $(CFLAGS) -pthread -fsanitize=thread $(filter %.c,$^) -o test_ringbuf_tsan
+	@setarch $$(uname -m) -R ./test_ringbuf_tsan 2000000
+
+test: test_canlog test_ringbuf
 	@./test_canlog
+	@./test_ringbuf
 
 clean:
 	rm -f can_receiver canreplay test_canlog test_layout can_epoll can_epoll_arm \
-	      can_send can_send_arm *.log
+	      can_send can_send_arm test_ringbuf test_ringbuf_tsan *.log
 
-.PHONY: all test clean arm
+.PHONY: all test tsan clean arm

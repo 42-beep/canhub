@@ -7,6 +7,8 @@ can_epoll
 can_send
 can_epoll_arm
 can_send_arm
+test_ringbuf
+test_ringbuf_tsan
 
 # 目标文件
 *.o
